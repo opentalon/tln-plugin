@@ -159,6 +159,15 @@ func (h *handler) Capabilities() plugin.CapabilitiesMsg {
 					{Name: "snapshot", Description: `Optional prior store snapshot to hydrate before asserting, e.g. {"1":{"current_stock":15}}. Re-asserting an unchanged value fires nothing.`, Type: "string", Required: false},
 				},
 			},
+			{
+				Name:        "check_call",
+				Description: "Policy check for the host: runs the rules in rules_dir over one tool call's facts and answers {\"verdict\":\"allow|block|requires\",\"rule\",\"reason\",\"verdicts\":[...]}. Any block blocks, else any requires asks for approval, else allow. Called by OpenTalon's orchestrator.policy, never by the model.",
+				UserOnly:    true,
+				Parameters: []plugin.ParameterMsg{
+					{Name: "facts", Description: `JSON array of facts about the call, e.g. [{"record_id":"1","attribute":":attr/tool.name","value":"bank.pay"}].`, Type: "string", Required: true},
+					{Name: "stage", Description: `"pre" before the call runs, "post" after it returned; asserted as check.stage on record 1.`, Type: "string", Required: false},
+				},
+			},
 		},
 		SystemPromptAddition: tlnDoc,
 		SupportsCallbacks:    true,
@@ -189,6 +198,8 @@ func (h *handler) ExecuteWithCallbacks(ctx context.Context, req plugin.Request, 
 		return h.execCheck(req)
 	case "evaluate":
 		return h.execEvaluate(ctx, req, host)
+	case "check_call":
+		return h.execCheckCall(ctx, req, host)
 	default:
 		return plugin.Response{CallID: req.ID, Error: "unknown action: " + req.Action}
 	}
