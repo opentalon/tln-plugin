@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/opentalon/opentalon v0.0.18
-	github.com/opentalon/tln-language v0.24.1-0.20261207181415-fb794274901e
+	github.com/opentalon/tln-language v0.25.0
 )
 
 require (
