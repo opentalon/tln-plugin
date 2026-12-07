@@ -223,3 +223,39 @@ func TestCheckCall_ReloadsChangedRules(t *testing.T) {
 		t.Fatalf("after change: verdict %s, want allow", got)
 	}
 }
+
+// On a Kubernetes ConfigMap volume each rule file is a symlink into a
+// ..data directory that is swapped on change; the swap must be seen.
+func TestCheckCall_ReloadsConfigMapSwap(t *testing.T) {
+	dir := t.TempDir()
+	write := func(version, src string) {
+		t.Helper()
+		vdir := filepath.Join(dir, version)
+		if err := os.Mkdir(vdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vdir, "r.tln"), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(dir, "..data_tmp")
+		if err := os.Symlink(version, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Same size on purpose: only the target changes.
+	write("..v1", `rule "Pay" { for records where type == "tool_call" and attr "tool.name" == "bank.pay" block "x" }`)
+	if err := os.Symlink(filepath.Join("..data", "r.tln"), filepath.Join(dir, "r.tln")); err != nil {
+		t.Fatal(err)
+	}
+	h := &handler{cfg: config{RulesDir: dir}}
+	if got := checkCall(t, h, "pre", map[string]any{"tool.name": "bank.pay"}).Verdict; got != "block" {
+		t.Fatalf("v1: verdict %s, want block", got)
+	}
+	write("..v2", `rule "Pay" { for records where type == "tool_call" and attr "tool.name" == "bank.fee" block "x" }`)
+	if got := checkCall(t, h, "pre", map[string]any{"tool.name": "bank.pay"}).Verdict; got != "allow" {
+		t.Fatalf("v2: verdict %s, want allow", got)
+	}
+}

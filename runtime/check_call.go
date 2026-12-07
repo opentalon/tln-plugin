@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -56,7 +57,7 @@ func (h *handler) execCheckCall(ctx context.Context, req plugin.Request, host pl
 	if err := json.Unmarshal([]byte(req.Args["facts"]), &factsIn); err != nil {
 		return plugin.Response{CallID: req.ID, Error: fmt.Sprintf("facts must be a JSON array of {record_id,attribute,value}: %v", err)}
 	}
-	src, n, err := h.policySource()
+	prog, n, err := h.policySource()
 	if err != nil {
 		return plugin.Response{CallID: req.ID, Error: "tln-plugin: " + err.Error()}
 	}
@@ -74,10 +75,9 @@ func (h *handler) execCheckCall(ctx context.Context, req plugin.Request, host pl
 		if err := store.Assert(ctx, facts); err != nil {
 			return plugin.Response{CallID: req.ID, Error: fmt.Sprintf("tln-plugin: assert facts: %v", err)}
 		}
-		res, err := tln.Run(ctx, src,
+		res, err := prog.Run(ctx,
 			tln.WithFactStore(store),
-			tln.WithToolResolver(&tlnCaller{host: host}),
-			tln.WithFilename("policy:"+req.ID))
+			tln.WithToolResolver(&tlnCaller{host: host}))
 		if err != nil {
 			return plugin.Response{CallID: req.ID, Error: fmt.Sprintf("tln-plugin: run policy rules: %v", err)}
 		}
@@ -123,70 +123,75 @@ func foldVerdicts(verdicts []tln.Verdict) checkCallResponse {
 	return out
 }
 
-// policyProgram is rules_dir read as one program, cached until the
+// policyProgram is rules_dir compiled as one program, cached until the
 // directory changes.
 type policyProgram struct {
-	mu  sync.Mutex
-	key string // names, sizes and mtimes of the files the program was read from
-	src string
-	n   int
-	err error
+	mu   sync.Mutex
+	key  string // the files the program was compiled from (rulesDirKey)
+	prog *tln.Program
+	n    int
+	err  error
 }
 
-// policySource returns every rule in rules_dir as one program, so a rule in
-// one file can override a rule in another, and how many files it read.
+// policySource returns every rule in rules_dir compiled as one program, so a
+// rule in one file can override a rule in another, and how many files it
+// read.
 //
 // The program is guarded, read and compiled once per change of the
-// directory, not on every check. A rules_dir that does not exist is an
+// directory; a check only runs it. A rules_dir that does not exist is an
 // error, not an empty rule set: a typo or an unmounted volume must not turn
 // every rule off. Each file passes the same source guard as a rule saved
 // through the admin API, and the files must compile together — two files
 // that each compile but name the same rule do not.
-func (h *handler) policySource() (string, int, error) {
+func (h *handler) policySource() (*tln.Program, int, error) {
 	key, err := rulesDirKey(h.cfg.RulesDir)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	p := &h.policy
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if key != p.key {
-		p.src, p.n, p.err = h.readPolicy()
+		p.prog, p.n, p.err = h.readPolicy()
 		p.key = key
 		if p.err != nil {
 			slog.Error("tln-plugin: policy rules in rules_dir do not compile; every check_call fails until they do",
 				"rules_dir", h.cfg.RulesDir, "error", p.err)
 		}
 	}
-	return p.src, p.n, p.err
+	return p.prog, p.n, p.err
 }
 
-func (h *handler) readPolicy() (string, int, error) {
+func (h *handler) readPolicy() (*tln.Program, int, error) {
 	store := &ruleStore{RootDir: h.cfg.RulesDir, connectors: h.connectorNames}
 	names, err := store.List()
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	var b strings.Builder
 	for _, name := range names {
 		src, err := store.Read(name)
 		if err != nil {
-			return "", 0, fmt.Errorf("rule %q: %w", name, err)
+			return nil, 0, fmt.Errorf("rule %q: %w", name, err)
 		}
 		if err := guardUnsafeSource(src, h.connectorNames); err != nil {
-			return "", 0, fmt.Errorf("rule %q: %w", name, err)
+			return nil, 0, fmt.Errorf("rule %q: %w", name, err)
 		}
 		b.WriteString(src)
 		b.WriteString("\n")
 	}
-	if err := tln.Check(b.String()); err != nil {
-		return "", 0, fmt.Errorf("rules_dir as one program: %w", err)
+	prog, err := tln.Compile(b.String(), tln.WithFilename("policy:"+h.cfg.RulesDir))
+	if err != nil {
+		return nil, 0, fmt.Errorf("rules_dir as one program: %w", err)
 	}
-	return b.String(), len(names), nil
+	return prog, len(names), nil
 }
 
-// rulesDirKey identifies the directory's current content by the names,
-// sizes and modification times of its rule files.
+// rulesDirKey identifies the directory's current content by its rule files'
+// names and, following symlinks, their targets' paths, sizes and
+// modification times. Following them matters: on a Kubernetes ConfigMap
+// volume each file is a symlink into a ..data directory that is swapped on
+// change, so the links themselves never change.
 func rulesDirKey(dir string) (string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -204,11 +209,16 @@ func rulesDirKey(dir string) (string, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tln") {
 			continue
 		}
-		fi, err := e.Info()
+		path := filepath.Join(dir, e.Name())
+		target, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return "", fmt.Errorf("rules_dir: %w", err)
 		}
-		fmt.Fprintf(&b, "%s\x00%d\x00%d\n", e.Name(), fi.Size(), fi.ModTime().UnixNano())
+		fi, err := os.Stat(target)
+		if err != nil {
+			return "", fmt.Errorf("rules_dir: %w", err)
+		}
+		fmt.Fprintf(&b, "%s\x00%s\x00%d\x00%d\n", e.Name(), target, fi.Size(), fi.ModTime().UnixNano())
 	}
 	return b.String(), nil
 }
