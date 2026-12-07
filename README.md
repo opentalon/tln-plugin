@@ -36,6 +36,51 @@ plugins:
 
 The host auto-fetches, builds, and pins the binary via `plugins.lock`. When `expose_http: true` is set on the entry, the host reverse-proxies `/{config-map-key}/*` from its webhook server to the plugin's HTTP listener — so the key `tln:` above gives you `/tln/*`. The capability name advertised to the LLM stays `tln-plugin` (`tln-plugin.execute_workflow`); operators pick any URL-friendly key they want.
 
+## Policy check (`check_call`)
+
+OpenTalon's `orchestrator.policy` sends every tool call (and, with `on: [post]`,
+its result) to `check_call` before it runs. The plugin runs **all `*.tln` files
+in `rules_dir`** as one program over the call's facts and answers with one
+verdict:
+
+```yaml
+orchestrator:
+  policy:
+    plugin: tln-plugin
+    action: check_call
+    on: [pre, post]
+plugins:
+  tln-plugin:
+    config:
+      rules_dir: "/etc/opentalon/tln-rules"
+```
+
+```tln
+rule "Large payments" {
+  for records where type == "tool_call" and attr "tool.name" == "bank.pay" and attr "arg.amount" > 1000
+  block "bank.pay"
+  reason "payment of {attr.arg.amount} is over 1000"
+}
+```
+
+- **Facts:** the host writes the call on record `1`, with `:record/type` = `tool_call`. The attributes are:
+  - `tool.*`
+  - `arg.*`: the model's arguments, typed by the action's schema
+  - `actor.*`: the WhoAmI profile
+  - `session.*`
+  - `spend.tokens_<window>` / `spend.price_<window>`
+  - `now.*`
+  - `result.*`: only on the post check
+  - `check.stage`: `pre` or `post`
+- **Answer:** `{"verdict":"allow|block|requires","rule":"…","reason":"…","verdicts":[…]}`.
+  - Any `block` blocks the call. Otherwise any `requires` makes the host ask the user for approval. Otherwise the call is allowed.
+  - An `allow` never outvotes a `block`. Use `strict` / `overrides` (resolved by tln) for exceptions; they work across files.
+- **Errors:** an unset or non-existent `rules_dir`, or rules that don't compile **together**, return an error, never `allow`. Two files that each compile but name the same rule don't compile together. The host's `fail_open` decides what happens then. An existing but empty `rules_dir` allows everything.
+- **When rules are compiled:** the directory is read and compiled once per change (file names, sizes, mtimes), not on every check. It is also compiled at start, so a broken directory is logged before the first tool call.
+- **Admin API:** `PUT/POST /rules` compiles the new rule together with the others and rejects a duplicate name with 400.
+- **Safety:** each file passes the same source guard as rules saved through the admin API, so there is no `env`, no `io` and no free `connector`.
+- **Visibility:** `check_call` is `user_only`: the model never sees it.
+
 ## Admin HTTP API
 
 When `admin_token` is set in the config block and the host has granted HTTP (`expose_http: true`), the plugin starts a management HTTP server on `OPENTALON_HTTP_PORT`. Every request requires `Authorization: Bearer <admin_token>`; missing or wrong tokens return `401`.
