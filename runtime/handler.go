@@ -55,6 +55,8 @@ type handler struct {
 	// `connector "…" via <name>`. Both empty for the plain build.
 	pluginOpts     []tln.Option
 	connectorNames map[string]bool
+	// policy caches rules_dir as the one program check_call runs.
+	policy policyProgram
 }
 
 // Configure parses the host-supplied config block. Empty configJSON is
@@ -73,6 +75,16 @@ func (h *handler) Configure(configJSON string) error {
 		slog.Info("tln-plugin: datalevin backend configured", "url", h.cfg.DatalevinURL)
 	} else {
 		slog.Info("tln-plugin: workflow-only mode (no datalevin_url configured)")
+	}
+
+	// The policy rules are checked as one program at start, so a directory
+	// that does not compile is reported now rather than at the first tool
+	// call. It is not fatal: check_call fails, and the host's fail_open
+	// decides what that means.
+	if h.cfg.RulesDir != "" {
+		if _, n, err := h.policySource(); err == nil {
+			slog.Info("tln-plugin: policy rules loaded", "rules_dir", h.cfg.RulesDir, "files", n)
+		}
 	}
 
 	port := os.Getenv("OPENTALON_HTTP_PORT")

@@ -75,7 +75,9 @@ rule "Large payments" {
 - **Answer:** `{"verdict":"allow|block|requires","rule":"…","reason":"…","verdicts":[…]}`.
   - Any `block` blocks the call. Otherwise any `requires` makes the host ask the user for approval. Otherwise the call is allowed.
   - An `allow` never outvotes a `block`. Use `strict` / `overrides` (resolved by tln) for exceptions; they work across files.
-- **Errors:** a missing `rules_dir` or a rule that doesn't compile returns an error, never `allow`. The host's `fail_open` decides what happens then. An empty `rules_dir` allows everything.
+- **Errors:** an unset or non-existent `rules_dir`, or rules that don't compile **together**, return an error, never `allow`. Two files that each compile but name the same rule don't compile together. The host's `fail_open` decides what happens then. An existing but empty `rules_dir` allows everything.
+- **When rules are compiled:** the directory is read and compiled once per change (file names, sizes, mtimes), not on every check. It is also compiled at start, so a broken directory is logged before the first tool call.
+- **Admin API:** `PUT/POST /rules` compiles the new rule together with the others and rejects a duplicate name with 400.
 - **Safety:** each file passes the same source guard as rules saved through the admin API, so there is no `env`, no `io` and no free `connector`.
 - **Visibility:** `check_call` is `user_only`: the model never sees it.
 

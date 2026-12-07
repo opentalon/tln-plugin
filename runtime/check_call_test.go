@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opentalon/opentalon/pkg/plugin"
+	"github.com/opentalon/tln-language/pkg/tln"
 )
 
 // The policy rules a deployment would keep in rules_dir, one per file. The
@@ -157,5 +159,67 @@ func TestCheckCall_HiddenFromModel(t *testing.T) {
 		if a.Name == "check_call" && !a.UserOnly {
 			t.Fatal("check_call must be user_only so the model never sees it")
 		}
+	}
+}
+
+// A rules_dir that is configured but missing — a typo, an unmounted volume —
+// must fail the check, never answer allow with no rules.
+func TestCheckCall_MissingRulesDirFails(t *testing.T) {
+	h := &handler{cfg: config{RulesDir: filepath.Join(t.TempDir(), "nope")}}
+	resp := h.ExecuteWithCallbacks(context.Background(), plugin.Request{
+		ID: "p", Action: "check_call", Args: map[string]string{"facts": callFacts(nil)},
+	}, &stubHost{})
+	if !strings.Contains(resp.Error, "rules_dir") {
+		t.Fatalf("missing dir: want an error, got error=%q content=%q", resp.Error, resp.StructuredContent)
+	}
+}
+
+// Two files that compile alone but name the same rule do not compile as the
+// one program check_call runs.
+func TestCheckCall_DuplicateRuleAcrossFilesFails(t *testing.T) {
+	dup := `rule "Same" { for records where type == "tool_call" block "x" }`
+	h := policyHandler(t, map[string]string{"a": dup, "b": dup})
+	resp := h.ExecuteWithCallbacks(context.Background(), plugin.Request{
+		ID: "p", Action: "check_call", Args: map[string]string{"facts": callFacts(nil)},
+	}, &stubHost{})
+	if !strings.Contains(resp.Error, "rules_dir as one program") {
+		t.Fatalf("want a compile error for the directory, got %q", resp.Error)
+	}
+}
+
+// The admin API refuses a rule that would break the directory as a whole.
+func TestRuleStore_SaveRejectsDuplicateAcrossFiles(t *testing.T) {
+	store := &ruleStore{RootDir: t.TempDir()}
+	src := `rule "Same" { for records where type == "tool_call" block "x" }`
+	if err := store.Save("a", src); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	err := store.Save("b", src)
+	if _, ok := err.(*tln.CompileError); !ok {
+		t.Fatalf("second save: want a *tln.CompileError (400), got %T %v", err, err)
+	}
+	// Replacing a rule with itself is not a duplicate.
+	if err := store.Save("a", src); err != nil {
+		t.Fatalf("re-save of the same rule: %v", err)
+	}
+}
+
+// The compiled directory is reused until a file changes, then re-read.
+func TestCheckCall_ReloadsChangedRules(t *testing.T) {
+	h := policyHandler(t, map[string]string{"r": `rule "Pay" { for records where type == "tool_call" and attr "tool.name" == "bank.pay" block "x" }`})
+	if got := checkCall(t, h, "pre", map[string]any{"tool.name": "bank.pay"}).Verdict; got != "block" {
+		t.Fatalf("before change: verdict %s, want block", got)
+	}
+	path := filepath.Join(h.cfg.RulesDir, "r.tln")
+	if err := os.WriteFile(path, []byte(`rule "Pay" { for records where type == "tool_call" and attr "tool.name" == "bank.refund" block "x" }`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Same size and same mtime second would hide the change on coarse clocks; bump the mtime.
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkCall(t, h, "pre", map[string]any{"tool.name": "bank.pay"}).Verdict; got != "allow" {
+		t.Fatalf("after change: verdict %s, want allow", got)
 	}
 }

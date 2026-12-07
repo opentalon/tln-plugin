@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/opentalon/opentalon/pkg/plugin"
 	"github.com/opentalon/tln-language/pkg/tln"
@@ -121,12 +123,45 @@ func foldVerdicts(verdicts []tln.Verdict) checkCallResponse {
 	return out
 }
 
-// policySource reads every rule in rules_dir into one program, so a rule in
-// one file can override a rule in another, and returns how many it read.
-// Each file passes the same source guard as a rule saved through the admin
-// API: a file dropped into the directory by hand gets no more power than one
-// posted to it.
+// policyProgram is rules_dir read as one program, cached until the
+// directory changes.
+type policyProgram struct {
+	mu  sync.Mutex
+	key string // names, sizes and mtimes of the files the program was read from
+	src string
+	n   int
+	err error
+}
+
+// policySource returns every rule in rules_dir as one program, so a rule in
+// one file can override a rule in another, and how many files it read.
+//
+// The program is guarded, read and compiled once per change of the
+// directory, not on every check. A rules_dir that does not exist is an
+// error, not an empty rule set: a typo or an unmounted volume must not turn
+// every rule off. Each file passes the same source guard as a rule saved
+// through the admin API, and the files must compile together — two files
+// that each compile but name the same rule do not.
 func (h *handler) policySource() (string, int, error) {
+	key, err := rulesDirKey(h.cfg.RulesDir)
+	if err != nil {
+		return "", 0, err
+	}
+	p := &h.policy
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if key != p.key {
+		p.src, p.n, p.err = h.readPolicy()
+		p.key = key
+		if p.err != nil {
+			slog.Error("tln-plugin: policy rules in rules_dir do not compile; every check_call fails until they do",
+				"rules_dir", h.cfg.RulesDir, "error", p.err)
+		}
+	}
+	return p.src, p.n, p.err
+}
+
+func (h *handler) readPolicy() (string, int, error) {
 	store := &ruleStore{RootDir: h.cfg.RulesDir, connectors: h.connectorNames}
 	names, err := store.List()
 	if err != nil {
@@ -144,5 +179,36 @@ func (h *handler) policySource() (string, int, error) {
 		b.WriteString(src)
 		b.WriteString("\n")
 	}
+	if err := tln.Check(b.String()); err != nil {
+		return "", 0, fmt.Errorf("rules_dir as one program: %w", err)
+	}
 	return b.String(), len(names), nil
+}
+
+// rulesDirKey identifies the directory's current content by the names,
+// sizes and modification times of its rule files.
+func rulesDirKey(dir string) (string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("rules_dir: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("rules_dir %q is not a directory", dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("rules_dir: %w", err)
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tln") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return "", fmt.Errorf("rules_dir: %w", err)
+		}
+		fmt.Fprintf(&b, "%s\x00%d\x00%d\n", e.Name(), fi.Size(), fi.ModTime().UnixNano())
+	}
+	return b.String(), nil
 }

@@ -57,6 +57,9 @@ func (s *ruleStore) Save(name, src string) error {
 	if err := validateRuleSource(src, s.connectors); err != nil {
 		return err
 	}
+	if err := s.validateWithOthers(name, src); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.RootDir, 0o755); err != nil {
 		return fmt.Errorf("create rules dir: %w", err)
 	}
@@ -64,6 +67,31 @@ func (s *ruleStore) Save(name, src string) error {
 		return fmt.Errorf("write rule: %w", err)
 	}
 	return nil
+}
+
+// validateWithOthers compiles src together with every other rule in the
+// directory, as check_call runs them: a rule that compiles alone but names
+// a block another file already names would otherwise be stored and fail
+// every policy check. Replacing a rule leaves its old version out.
+func (s *ruleStore) validateWithOthers(name, src string) error {
+	names, err := s.List()
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, other := range names {
+		if other == name {
+			continue
+		}
+		otherSrc, err := s.Read(other)
+		if err != nil {
+			return fmt.Errorf("rule %q: %w", other, err)
+		}
+		b.WriteString(otherSrc)
+		b.WriteString("\n")
+	}
+	b.WriteString(src)
+	return tln.Check(b.String())
 }
 
 // Read returns the Tln source for the named rule.
